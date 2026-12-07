@@ -40,12 +40,12 @@ SEARCH = {
 LIMIT = 40
 MAX_PAGES = 30
 PAGE_PAUSE = (1.5, 3.5)       # пауза между страницами, сек
-CHECK_INTERVAL_MIN = 1        # период проверки, мин (+-20% случайно)
+CHECK_INTERVAL_MIN = 1       # период проверки, мин (+-20% случайно)
 DELETE_AFTER = 20              # сколько циклов подряд объявление должно отсутствовать, чтобы считаться удалённым
 TIME_FIELD = "refreshed"      # "created" (время создания) или "refreshed" (время поднятия)
 LINK_TITLES = True            # название в сообщении - ссылка на объявление
 SHOW_DESCRIPTION = True       # описание в сворачиваемой цитате (только для "Добавлено")
-DESC_MAX = 300                # макс. длина описания, символов
+DESC_MAX = 300               # макс. длина описания, символов
 SILENT_DELETIONS = True       # сообщения только с удалениями приходят без звука
 ALERT_AFTER_FAILS = 3         # после скольких неудачных циклов подряд слать тревогу в Telegram
 STATE_FILE = Path("olx_state.json")
@@ -191,21 +191,17 @@ def fmt_price(ad: dict) -> str:
     return "без цены" if ad["price"] is None else f"{ad['price']} {ad['currency']}".strip()
 
 
-def head(ad: dict, link: bool = True) -> str:
+def head(ad: dict) -> str:
     t = esc(ad["title"])
-    if link and LINK_TITLES and ad.get("url"):
+    if LINK_TITLES and ad.get("url"):
         href = html.escape(ad["url"], quote=False).replace('"', "&quot;")
         t = f'<a href="{href}">{t}</a>'
     return f"<b>{t}</b>"
 
 
-def meta(ad: dict, price_html: str | None = None) -> str:
-    return f"{price_html or '💰 ' + fmt_price(ad)}  ·  🕒 {fmt_when(ad['when'])}  ·  🆔 {ad['id']}"
-
-
 def quote(ad: dict) -> str:
     d = ad.get("description") or ""
-    return f"\n<blockquote expandable>{esc(d)}</blockquote>" if SHOW_DESCRIPTION and d else ""
+    return f"<blockquote expandable>{esc(d)}</blockquote>" if SHOW_DESCRIPTION and d else ""
 
 
 def price_change(old: dict, ad: dict) -> str | None:
@@ -218,20 +214,30 @@ def price_change(old: dict, ad: dict) -> str | None:
     return f"💱 <s>{fmt_price(old)}</s> → {fmt_price(ad)}"
 
 
+def entry(ad: dict, price_html: str | None = None, was_title: str | None = None, desc: bool = False) -> str:
+    """Блок объявления: название, [было], цена, время, [описание], id-хэштег (внизу)."""
+    parts = [head(ad)]
+    if was_title:
+        parts.append(f"✏️ было: <s>{esc(was_title)}</s>")
+    parts.append(price_html or f"💰 {fmt_price(ad)}")
+    parts.append(f"🕒 {fmt_when(ad['when'])}")
+    if desc and quote(ad):
+        parts.append(quote(ad))
+    parts.append(f"🆔 #id{ad['id']}")      # хэштег должен содержать буквы, чисто цифровой Telegram не распознаёт
+    return "\n".join(parts)
+
+
 def entry_added(ad: dict) -> str:
-    return f"{head(ad)}\n{meta(ad)}{quote(ad)}"
+    return entry(ad, desc=True)
 
 
 def entry_deleted(ad: dict) -> str:
-    return f"{head(ad, link=False)}\n{meta(ad)}"
+    return entry(ad)                      # название тоже ссылка: OLX оставляет неактивное объявление доступным
 
 
 def entry_changed(old: dict, ad: dict) -> str:
-    lines = [head(ad)]
-    if old["title"] != ad["title"]:
-        lines.append(f"✏️ было: <s>{esc(old['title'])}</s>")
-    lines.append(meta(ad, price_change(old, ad)))
-    return "\n".join(lines)
+    return entry(ad, price_html=price_change(old, ad),
+                 was_title=old["title"] if old["title"] != ad["title"] else None)
 
 
 def build_messages(sections: list[tuple[str, list[str]]], footer: str = "") -> list[str]:
