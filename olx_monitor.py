@@ -344,7 +344,8 @@ def run_cycle() -> None:
                 time.sleep(1)
             tg_send(msg, silent=silent)
     save_state(new_state)          # только после успешной отправки
-    log(f"всего {len(cur)}: +{len(added)} ~{len(changed)} -{len(deleted)}")
+    if added or changed or deleted:
+        log(f"всего {len(cur)}: +{len(added)} ~{len(changed)} -{len(deleted)}")
 
 
 def main() -> None:
