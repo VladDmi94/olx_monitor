@@ -41,12 +41,13 @@ LIMIT = 40
 MAX_PAGES = 30
 PAGE_PAUSE = (1.5, 3.5)       # пауза между страницами, сек
 CHECK_INTERVAL_MIN = 1       # период проверки, мин (+-20% случайно)
-DELETE_AFTER = 20              # сколько циклов подряд объявление должно отсутствовать, чтобы считаться удалённым
+HIDE_AFTER = 1                # сколько циклов подряд объявление должно отсутствовать, чтобы прислать "Скрыто"
+KEEP_HOURS = 48               # сколько часов помнить скрытое объявление (для "Восстановлено" / "Изменено")
 TIME_FIELD = "refreshed"      # "created" (время создания) или "refreshed" (время поднятия)
 LINK_TITLES = True            # название в сообщении - ссылка на объявление
 SHOW_DESCRIPTION = True       # описание в сворачиваемой цитате (только для "Добавлено")
 DESC_MAX = 300               # макс. длина описания, символов
-SILENT_DELETIONS = True       # сообщения только с удалениями приходят без звука
+SILENT_HIDDEN = False         # сообщения, где только "Скрыто", приходят без звука
 ALERT_AFTER_FAILS = 3         # после скольких неудачных циклов подряд слать тревогу в Telegram
 STATE_FILE = Path("olx_state.json")
 CSV_FILE = Path("olx_results.csv")
@@ -133,24 +134,44 @@ def fetch_all() -> tuple[dict[str, dict], bool]:
 
 
 # ---------------- сравнение ----------------
+def is_hidden(item: dict) -> bool:
+    return bool(item.get("hidden_at"))
+
+
+def expired(item: dict, now: datetime) -> bool:
+    try:
+        return (now - datetime.fromisoformat(item["hidden_at"])).total_seconds() > KEEP_HOURS * 3600
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
 def diff(state: dict, cur: dict):
-    added, changed, deleted, new_state = [], [], [], {}
+    """added / changed / restored / hidden и новое состояние."""
+    now = datetime.now()
+    added, changed, restored, hidden, new_state = [], [], [], [], {}
     for k, ad in cur.items():
         old = state.get(k)
         if old is None:
             added.append(ad)
         elif (old["price"], old["currency"], old["title"]) != (ad["price"], ad["currency"], ad["title"]):
             changed.append((old, ad))
-        new_state[k] = {**ad, "missing": 0}
+        elif is_hidden(old):
+            restored.append(ad)
+        new_state[k] = {**ad, "missing": 0, "hidden_at": None}
     for k, old in state.items():
         if k in cur:
             continue
+        if is_hidden(old):
+            if not expired(old, now):          # старше KEEP_HOURS - молча забываем
+                new_state[k] = old
+            continue
         miss = old.get("missing", 0) + 1
-        if miss >= DELETE_AFTER:
-            deleted.append(old)
+        if miss >= HIDE_AFTER:
+            hidden.append(old)
+            new_state[k] = {**old, "missing": miss, "hidden_at": now.isoformat(timespec="seconds")}
         else:
             new_state[k] = {**old, "missing": miss}
-    return added, changed, deleted, new_state
+    return added, changed, restored, hidden, new_state
 
 
 # ---------------- форматирование ----------------
@@ -231,8 +252,8 @@ def entry_added(ad: dict) -> str:
     return entry(ad, desc=True)
 
 
-def entry_deleted(ad: dict) -> str:
-    return entry(ad)                      # название тоже ссылка: OLX оставляет неактивное объявление доступным
+def entry_plain(ad: dict) -> str:
+    return entry(ad)                      # для "Скрыто" / "Восстановлено": название - ссылка, OLX оставляет объявление доступным
 
 
 def entry_changed(old: dict, ad: dict) -> str:
@@ -319,33 +340,35 @@ def run_cycle() -> None:
     doc = load_state()
     if doc is None:
         tg_send(f"🚀 Мониторинг запущен. Отслеживается объявлений: {len(cur)}")
-        save_state({k: {**v, "missing": 0} for k, v in cur.items()})
+        save_state({k: {**v, "missing": 0, "hidden_at": None} for k, v in cur.items()})
         log(f"точка отсчёта: {len(cur)} объявлений")
         return
 
     state = doc["items"]
-    if len(state) >= 10 and len(cur) < len(state) * 0.5 and _suspicious_streak < 3:
+    active = sum(1 for v in state.values() if not is_hidden(v))     # скрытые в сравнение не входят
+    if active >= 10 and len(cur) < active * 0.5 and _suspicious_streak < 3:
         _suspicious_streak += 1
-        log(f"подозрительно мало объявлений ({len(cur)} против {len(state)}), пропускаю ({_suspicious_streak}/3)")
+        log(f"подозрительно мало объявлений ({len(cur)} против {active}), пропускаю ({_suspicious_streak}/3)")
         return
     _suspicious_streak = 0
 
-    added, changed, deleted, new_state = diff(state, cur)
+    added, changed, restored, hidden, new_state = diff(state, cur)
     groups = [
         ("🆕 Добавлено", [entry_added(a) for a in added]),
         ("🔄 Изменено", [entry_changed(o, n) for o, n in changed]),
-        ("🗑 Удалено", [entry_deleted(d) for d in deleted]),
+        ("⤴️ Восстановлено", [entry_plain(r) for r in restored]),
+        ("⤵️ Скрыто", [entry_plain(h) for h in hidden]),
     ]
     sections = [(f"{t} ({len(l)})", l) for t, l in groups if l]
     if sections:
-        silent = SILENT_DELETIONS and not added and not changed
+        silent = SILENT_HIDDEN and bool(hidden) and not (added or changed or restored)
         for i, msg in enumerate(build_messages(sections, f"📊 Всего в выдаче: {len(cur)}")):
             if i:
                 time.sleep(1)
             tg_send(msg, silent=silent)
     save_state(new_state)          # только после успешной отправки
-    if added or changed or deleted:
-        log(f"всего {len(cur)}: +{len(added)} ~{len(changed)} -{len(deleted)}")
+    if added or changed or restored or hidden:
+        log(f"всего {len(cur)}: +{len(added)} ~{len(changed)} ⤴{len(restored)} ⤵{len(hidden)}")
 
 
 def main() -> None:
